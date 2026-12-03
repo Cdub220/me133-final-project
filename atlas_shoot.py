@@ -2,6 +2,8 @@ import rclpy
 import numpy as np
 
 from asyncio import Future
+from pathlib import Path
+from xml.etree import ElementTree
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Header
@@ -70,6 +72,7 @@ class TrajectoryNode(Node):
             0, -0.340413, 0, -0.376189, 0, 0.716602,        # Right leg
         ])
         self.lam = 40.0
+        self.gamma = 0.01
         self.qc = self.q0.copy()
 
         # Use forward kinematics in the upright stance for the planted feet.
@@ -113,24 +116,19 @@ class TrajectoryNode(Node):
 
         self.end_time = 5.70
         self.tfbroad = TransformBroadcaster(self)
-        # The rim center
-        self.hoop_center = np.array([3.0, 0, 3.05])
+        # Read the rim center from the same URDF as the RViz launch.
+        hoop_urdf = Path(__file__).resolve().parent / 'atlas_description/urdf/basketball_hoop.urdf'
+        rim_origin = ElementTree.parse(hoop_urdf).find("./joint[@name='court_to_hoop']/origin")
+        self.hoop_center = np.fromstring(rim_origin.get('xyz'), sep=' ')
+        self.ball_radius = 0.12
+        self.rim_radius = 0.225 
+        self.rim_clearance = 0.005
         self.ball_offset = np.array([0, 0.06, 0.12])
         self.release_time = 3.15
-        self.flight_time = 1.10
         self.gravity = np.array([0, 0, -9.81])
-        self.ball_release, _ = goto(
-            self.release_time - 2.85, 0.60, self.pset[2], self.pfollow[2]
-        )
-        self.ball_release += self.ball_offset
-
-        # Solve the projectile equation for the velocity at release.
-        T = self.flight_time
-        self.ball_velocity = (self.hoop_center - self.ball_release) / T - 0.5 * self.gravity * T
-        vz = self.ball_velocity[2]
-        height = self.ball_release[2] - 0.12  # The ball radius is 0.12 m.
-        g = -self.gravity[2]
-        self.landing_time = (vz + np.sqrt(vz**2 + 2 * g * height)) / g
+        self.release_swing = 0.06
+        self.pelvis_drive = np.array([2.2, 0, 2.5])
+        self.ball_release = None
 
         self.timer = self.create_timer(
             self.dt, self.update
@@ -221,8 +219,65 @@ class TrajectoryNode(Node):
             vright - vpelvis,
             np.array([0, -vpelvis[2], 0]),
         ))
-        qdot = np.linalg.pinv(J) @ (xdot + self.lam * error)
+        Jinv = J.T @ np.linalg.inv(J @ J.T + self.gamma**2 * np.eye(J.shape[0]))
+        qdot = Jinv @ (xdot + self.lam * error)
         self.qc = self.qc + self.dt * qdot
+
+        release_elapsed = self.t - self.release_time
+        if abs(release_elapsed) < self.release_swing:
+            ball_center = pelvis + prhand + self.ball_offset
+            delta = self.hoop_center - ball_center
+            distance = np.linalg.norm(delta[:2])
+            g = -self.gravity[2]
+
+            # Flight tiem needed for the ball to get to the rim
+            min_entry = np.arcsin((self.ball_radius + self.rim_clearance) / self.rim_radius)
+            clearance_distance = delta[2] + distance * np.tan(min_entry)
+            flight_time = np.sqrt(2 * max(np.linalg.norm(delta), clearance_distance) / g)
+            launch_velocity = delta / flight_time - 0.5 * self.gravity * flight_time
+
+            pelvis_drive = self.pelvis_drive.copy()
+            if distance > 0:
+                pelvis_drive[:2] = self.pelvis_drive[0] * delta[:2] / distance
+            else:
+                pelvis_drive[:2] = 0
+
+            Jhand = Jvrhand @ Mrhand
+            hand_velocity = vpelvis + Jhand @ qdot
+            Jhand_inv = Jhand.T @ np.linalg.inv(Jhand @ Jhand.T + self.gamma**2 * np.eye(3))
+            dq = Jhand_inv @ (launch_velocity - hand_velocity - pelvis_drive)
+
+            # Let the legs absorb part of the pelvis motion during release.
+            foot_velocity = -0.5 * pelvis_drive
+            Jleft_inv = Jvlfoot.T @ np.linalg.inv(
+                Jvlfoot @ Jvlfoot.T + self.gamma**2 * np.eye(3)
+            )
+            Jright_inv = Jvrfoot.T @ np.linalg.inv(
+                Jvrfoot @ Jvrfoot.T + self.gamma**2 * np.eye(3)
+            )
+            dq += Mlfoot.T @ (Jleft_inv @ foot_velocity)
+            dq += Mrfoot.T @ (Jright_inv @ foot_velocity)
+
+            u = abs(release_elapsed) / self.release_swing
+            swing = release_elapsed * (1 - u)**2
+            swing_rate = (1 - u) * (1 - 3 * u)
+            pelvis = pelvis + swing * pelvis_drive
+            vpelvis = vpelvis + swing_rate * pelvis_drive
+            q = q + swing * dq
+            qdot = qdot + swing_rate * dq
+
+        hand, _, Jv, _ = rhand.fkin(Mrhand @ q)
+        ball_position = pelvis + hand + self.ball_offset
+        if release_elapsed >= -1e-9:
+            if self.ball_release is None:
+                self.ball_release = ball_position.copy()
+                self.ball_velocity = vpelvis + Jv @ Mrhand @ qdot
+                vz = self.ball_velocity[2]
+                g = -self.gravity[2]
+                height = self.ball_release[2] - self.ball_radius
+                self.landing_time = (vz + np.sqrt(vz**2 + 2 * g * height)) / g
+            flight = min(max(release_elapsed, 0), self.landing_time)
+            ball_position = self.ball_release + self.ball_velocity * flight + 0.5 * self.gravity * flight**2
 
         ##############################################################
         # PUBLISH JOINT STATES
@@ -245,13 +300,6 @@ class TrajectoryNode(Node):
             position=q.tolist(),
             velocity=qdot.tolist()
         ))
-
-        # Follow the hand until release, then move under gravity until landing.
-        if self.t < self.release_time:
-            ball_position = pright + self.ball_offset
-        else:
-            t = min(self.t - self.release_time, self.landing_time)
-            ball_position = self.ball_release + self.ball_velocity * t + 0.5 * self.gravity * t**2
 
         self.tfbroad.sendTransform(TransformStamped(
             header=header,
