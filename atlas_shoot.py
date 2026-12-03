@@ -9,6 +9,12 @@ from std_msgs.msg import Header
 # Grab the Utilities
 from utils.TrajectoryUtils import goto, hold
 
+from geometry_msgs.msg import TransformStamped
+from tf2_ros import TransformBroadcaster
+from hw5code.KinematicChain import KinematicChain
+from utils.TransformHelpers import Roty, Transform_from_Rp, eR
+
+
 
 #
 # Trajectory Generator Node Class
@@ -36,85 +42,95 @@ class TrajectoryNode(Node):
             'r_leg_hpz', 'r_leg_kny'
         ]
 
-        # ------------------------------------------------------------
-        # Starting position: Both arms down
-        # ------------------------------------------------------------
+        # Each chain starts at the pelvis. Both arm chains share the spine
+        # joints in the full Jacobian.
+        spine = ['back_bkz', 'back_bky', 'back_bkx']
+        arm = ['shz', 'shx', 'ely', 'elx', 'wry', 'wrx', 'wry2']
+        leg = ['hpz', 'hpx', 'hpy', 'kny', 'aky', 'akx']
+        self.chains = {}
+        joint_basis = np.eye(len(self.jointnames))
+        chain_names = {'utorso': spine}
+        for side in ('l', 'r'):
+            chain_names[side + '_foot'] = [side + '_leg_' + name for name in leg]
+            chain_names[side + '_hand'] = spine + [side + '_arm_' + name for name in arm]
 
-        q0 = dict.fromkeys(self.jointnames, 0.0)
+        for tip, names in chain_names.items():
+            chain = KinematicChain(self, 'pelvis', tip, names)
+            indices = [self.jointnames.index(name) for name in names]
+            # Select this chain's joints and map its Jacobian back to Atlas.
+            self.chains[tip] = chain, joint_basis[indices]
 
-        q0['r_arm_shx'] = np.deg2rad(75)
-        q0['l_arm_shx'] = np.deg2rad(-75)
-
-        # ------------------------------------------------------------
-        # Intermediate position: Bring right arm forward
-        # ------------------------------------------------------------
-
-        qtuck = q0.copy()
-
-        qtuck.update({
-            'r_arm_shz': np.deg2rad(55),
-            'r_arm_shx': np.deg2rad(70),
-            'r_arm_ely': np.deg2rad(25),
-            'r_arm_elx': np.deg2rad(-65),
-        })
-
-        # ------------------------------------------------------------
-        # Shooting-ready position: Elbow bent 90 degrees
-        # ------------------------------------------------------------
-
-        qready = qtuck.copy()
-
-        qready.update({
-            'r_arm_shz': np.deg2rad(75),
-            'r_arm_shx': np.deg2rad(-20),
-            'r_arm_ely': np.deg2rad(30),
-            'r_arm_elx': np.deg2rad(-90),
-        })
-
-        # ------------------------------------------------------------
-        # Release position: Extend arm toward basket
-        # ------------------------------------------------------------
-
-        qrelease = qready.copy()
-
-        qrelease.update({
-            'r_arm_shz': np.deg2rad(85),
-            'r_arm_shx': np.deg2rad(-50),
-            'r_arm_elx': np.deg2rad(-10),
-        })
-
-        # ------------------------------------------------------------
-        # Convert joint dictionaries into NumPy arrays
-        # ------------------------------------------------------------
-
+        # Starting pose for the Cartesian trajectory, in joint order.
         self.q0 = np.array([
-            q0[n] for n in self.jointnames
+            0, -0.026, 0,                                  # Back
+            2.114466, 1.041130, -1.049314, -1.102530, 0, 0, 0,  # Left arm
+            0, -0.340413, 0, -0.376189, 0, 0.716602,        # Left leg
+            0,                                             # Neck
+            -2.106799, 1.065570, 1.080991, 1.057147, 0, 0, 0,  # Right arm
+            0, -0.340413, 0, -0.376189, 0, 0.716602,        # Right leg
         ])
+        self.lam = 40.0
+        self.qc = self.q0.copy()
 
-        self.qtuck = np.array([
-            qtuck[n] for n in self.jointnames
+        # Use forward kinematics in the upright stance for the planted feet.
+        left_foot, _ = self.chains['l_foot']
+        right_foot, _ = self.chains['r_foot']
+        pleft, Rleft, _, _ = left_foot.fkin(np.zeros(6))
+        pright, Rright, _, _ = right_foot.fkin(np.zeros(6))
+        pelvis_upright = np.array([0, 0, 0.862])
+        self.feet = {
+            'l_foot': (pelvis_upright + pleft, Rleft),
+            'r_foot': (pelvis_upright + pright, Rright),
+        }
+
+        # Position targets in world coordinates
+        self.pstart = np.array([
+            [0, 0, 0.830],         # Pelvis
+            [0.49, 0.15, 1.21],    # Left hand
+            [0.49, -0.16, 1.20],   # Right hand
         ])
-
-        self.qready = np.array([
-            qready[n] for n in self.jointnames
+        self.pset = np.array([
+            [-0.03, 0, 0.780],     # Pelvis
+            [0.38, 0.12, 1.49],    # Left hand
+            [0.39, -0.13, 1.46],   # Right hand
         ])
-
-        self.qrelease = np.array([
-            qrelease[n] for n in self.jointnames
+        self.pfollow = np.array([
+            [0.02, 0, 0.854],      # Pelvis
+            [0.43, 0.31, 1.52],    # Left hand
+            [0.57, -0.20, 1.79],   # Right hand
         ])
 
         ##############################################################
         # SETUP NODE LOGISTICS
 
         self.pubjoint = self.create_publisher(
-            JointState, '/joint_states', 10
+            JointState, '/atlas_shot/joint_states', 10
         )
 
         # Update at 100 Hz
         self.dt = 0.01
         self.t = -self.dt
 
-        self.end_time = 9.5
+        self.end_time = 5.70
+        self.tfbroad = TransformBroadcaster(self)
+        # The rim center
+        self.hoop_center = np.array([3.0, 0, 3.05])
+        self.ball_offset = np.array([0, 0.06, 0.12])
+        self.release_time = 3.15
+        self.flight_time = 1.10
+        self.gravity = np.array([0, 0, -9.81])
+        self.ball_release, _ = goto(
+            self.release_time - 2.85, 0.60, self.pset[2], self.pfollow[2]
+        )
+        self.ball_release += self.ball_offset
+
+        # Solve the projectile equation for the velocity at release.
+        T = self.flight_time
+        self.ball_velocity = (self.hoop_center - self.ball_release) / T - 0.5 * self.gravity * T
+        vz = self.ball_velocity[2]
+        height = self.ball_release[2] - 0.12  # The ball radius is 0.12 m.
+        g = -self.gravity[2]
+        self.landing_time = (vz + np.sqrt(vz**2 + 2 * g * height)) / g
 
         self.timer = self.create_timer(
             self.dt, self.update
@@ -143,72 +159,70 @@ class TrajectoryNode(Node):
         ##############################################################
         # COMPUTE TRAJECTORY AT THIS TIME INSTANCE
 
-        # Hold both arms down
-        if self.t < 1.0:
-
-            q, qdot = hold(self.q0)
-
-        # Move right arm forward
-        elif self.t < 2.0:
-
-            q, qdot = goto(
-                self.t - 1.0, 1.0,
-                self.q0, self.qtuck
-            )
-
-        # Raise into shooting-ready position
-        elif self.t < 4.0:
-
-            q, qdot = goto(
-                self.t - 2.0, 2.0,
-                self.qtuck, self.qready
-            )
-
-        # Hold shooting-ready position
-        elif self.t < 4.8:
-
-            q, qdot = hold(self.qready)
-
-        # Extend shoulder and elbow to shoot
-        elif self.t < 5.8:
-
-            q, qdot = goto(
-                self.t - 4.8, 1.0,
-                self.qready, self.qrelease
-            )
-
-        # Hold follow-through (no wrist flick)
-        elif self.t < 6.5:
-
-            q, qdot = hold(self.qrelease)
-
-        # Return to shooting-ready position
-        elif self.t < 7.5:
-
-            q, qdot = goto(
-                self.t - 6.5, 1.0,
-                self.qrelease, self.qready
-            )
-
-        # Lower arm toward chest
-        elif self.t < 8.5:
-
-            q, qdot = goto(
-                self.t - 7.5, 1.0,
-                self.qready, self.qtuck
-            )
-
-        # Return to arms-down position
-        elif self.t < self.end_time:
-
-            q, qdot = goto(
-                self.t - 8.5, 1.0,
-                self.qtuck, self.q0
-            )
-
+        if self.t < 0.70:
+            pd, vd = hold(self.pstart)
+        elif self.t < 2.00:
+            pd, vd = goto(self.t - 0.70, 1.30, self.pstart, self.pset)
+        elif self.t < 2.85:
+            pd, vd = hold(self.pset)
+        elif self.t < 3.45:
+            pd, vd = goto(self.t - 2.85, 0.60, self.pset, self.pfollow)
+        elif self.t < 4.15:
+            pd, vd = hold(self.pfollow)
         else:
+            pd, vd = goto(min(self.t, self.end_time) - 4.15, 1.55,
+                         self.pfollow, self.pstart)
 
-            q, qdot = hold(self.q0)
+        ##############################################################
+        # INVERSE KINEMATICS
+
+        pelvis, pleft, pright = pd
+        pitch = -0.05 + (0.854 - pelvis[2])
+        Rtorso = Roty(pitch)
+        lfoot, Mlfoot = self.chains['l_foot']
+        rfoot, Mrfoot = self.chains['r_foot']
+        lhand, Mlhand = self.chains['l_hand']
+        rhand, Mrhand = self.chains['r_hand']
+        torso, Mtorso = self.chains['utorso']
+        plfoot_d, Rlfoot_d = self.feet['l_foot']
+        prfoot_d, Rrfoot_d = self.feet['r_foot']
+
+        q = self.qc.copy()
+        plfoot, Rlfoot, Jvlfoot, Jwlfoot = lfoot.fkin(Mlfoot @ q)
+        prfoot, Rrfoot, Jvrfoot, Jwrfoot = rfoot.fkin(Mrfoot @ q)
+        plhand, _, Jvlhand, _ = lhand.fkin(Mlhand @ q)
+        prhand, _, Jvrhand, _ = rhand.fkin(Mrhand @ q)
+        _, Rtorso_current, _, Jwtorso = torso.fkin(Mtorso @ q)
+
+        error = np.concatenate((
+            plfoot_d - pelvis - plfoot,
+            eR(Rlfoot_d, Rlfoot),
+            prfoot_d - pelvis - prfoot,
+            eR(Rrfoot_d, Rrfoot),
+            pleft - pelvis - plhand,
+            pright - pelvis - prhand,
+            eR(Rtorso, Rtorso_current),
+        ))
+
+        # Stack the Jacobians in the same order as the task errors.
+        J = np.vstack((
+            Jvlfoot @ Mlfoot, Jwlfoot @ Mlfoot,
+            Jvrfoot @ Mrfoot, Jwrfoot @ Mrfoot,
+            Jvlhand @ Mlhand, Jvrhand @ Mrhand,
+            Jwtorso @ Mtorso,
+        ))
+
+        # The chains are measured from the moving pelvis.
+        vpelvis, vleft, vright = vd
+        xdot = np.concatenate((
+            -vpelvis, np.zeros(3),
+            -vpelvis, np.zeros(3),
+            vleft - vpelvis,
+            vright - vpelvis,
+            np.array([0, -vpelvis[2], 0]),
+        ))
+        qdot = np.linalg.pinv(J) @ (xdot + self.lam * error)
+        self.qc = self.qc + self.dt * qdot
 
         ##############################################################
         # PUBLISH JOINT STATES
@@ -218,6 +232,13 @@ class TrajectoryNode(Node):
             frame_id='world'
         )
 
+        # Keep RViz in the world frame while the pelvis dips and rises.
+        self.tfbroad.sendTransform(TransformStamped(
+            header=header,
+            child_frame_id='pelvis',
+            transform=Transform_from_Rp(np.eye(3), pelvis),
+        ))
+
         self.pubjoint.publish(JointState(
             header=header,
             name=self.jointnames,
@@ -225,10 +246,24 @@ class TrajectoryNode(Node):
             velocity=qdot.tolist()
         ))
 
+        # Follow the hand until release, then move under gravity until landing.
+        if self.t < self.release_time:
+            ball_position = pright + self.ball_offset
+        else:
+            t = min(self.t - self.release_time, self.landing_time)
+            ball_position = self.ball_release + self.ball_velocity * t + 0.5 * self.gravity * t**2
+
+        self.tfbroad.sendTransform(TransformStamped(
+            header=header,
+            child_frame_id='basketball',
+            transform=Transform_from_Rp(np.eye(3), ball_position),
+        ))
+
         ##############################################################
         # STOP TRAJECTORY AFTER FINAL PUBLISH
 
-        if self.t >= self.end_time:
+        if self.t >= self.end_time - 1e-9:
+            self.timer.cancel()
 
             if not self.future.done():
                 self.future.set_result(

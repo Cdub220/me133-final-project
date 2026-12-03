@@ -1,0 +1,144 @@
+<?xml version="1.0"?>
+<robot name="basketball_hoop">
+  <material name="rim_orange"><color rgba="0.92 0.25 0.04 1"/></material>
+  <material name="backboard_white"><color rgba="0.92 0.93 0.96 1"/></material>
+  <link name="world"/>
+  <joint name="court_to_hoop" type="fixed">
+    <parent link="world"/>
+    <child link="basketball_hoop"/>
+    <origin xyz="3 0 3.05"/>
+  </joint>
+  <link name="basketball_hoop">
+    <visual>
+      <origin xyz="0.39 0 0.38"/>
+      <geometry><box size="0.06 1.80 1.05"/></geometry>
+      <material name="backboard_white"/>
+    </visual>
+    <visual>
+      <origin xyz="0.302 0 0"/>
+      <geometry><box size="0.145 0.06 0.03"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <!-- Short tangent segments form an open rim with a 0.45 m inner diameter. -->
+    <visual>
+      <origin xyz="0.23500 0.00000 0" rpy="0 0 1.57080"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.22699 0.06082 0" rpy="0 0 1.83260"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.20352 0.11750 0" rpy="0 0 2.09440"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.16617 0.16617 0" rpy="0 0 2.35619"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.11750 0.20352 0" rpy="0 0 2.61799"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.06082 0.22699 0" rpy="0 0 2.87979"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.00000 0.23500 0" rpy="0 0 3.14159"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.06082 0.22699 0" rpy="0 0 3.40339"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.11750 0.20352 0" rpy="0 0 3.66519"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.16617 0.16617 0" rpy="0 0 3.92699"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.20352 0.11750 0" rpy="0 0 4.18879"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.22699 0.06082 0" rpy="0 0 4.45059"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.23500 0.00000 0" rpy="0 0 4.71239"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.22699 -0.06082 0" rpy="0 0 4.97419"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.20352 -0.11750 0" rpy="0 0 5.23599"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.16617 -0.16617 0" rpy="0 0 5.49779"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.11750 -0.20352 0" rpy="0 0 5.75959"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.06082 -0.22699 0" rpy="0 0 6.02139"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.00000 -0.23500 0" rpy="0 0 6.28319"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.06082 -0.22699 0" rpy="0 0 6.54498"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.11750 -0.20352 0" rpy="0 0 6.80678"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.16617 -0.16617 0" rpy="0 0 7.06858"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.20352 -0.11750 0" rpy="0 0 7.33038"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.22699 -0.06082 0" rpy="0 0 7.59218"/>
+      <geometry><box size="0.064 0.020 0.020"/></geometry>
+      <material name="rim_orange"/>
+    </visual>
+  </link>
+</robot>

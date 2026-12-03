@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<robot name="basketball">
+  <link name="basketball">
+    <visual>
+      <geometry><sphere radius="0.12"/></geometry>
+      <material name="basketball_orange"><color rgba="0.90 0.32 0.04 1"/></material>
+    </visual>
+  </link>
+</robot>
