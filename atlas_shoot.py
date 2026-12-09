@@ -14,8 +14,20 @@ from utils.TrajectoryUtils import goto, hold
 from geometry_msgs.msg import TransformStamped
 from tf2_ros import TransformBroadcaster
 from hw5code.KinematicChain import KinematicChain
-from utils.TransformHelpers import Roty, Transform_from_Rp, eR
+from utils.TransformHelpers import Transform_from_Rp, eR
 
+
+def foot_relative_kinematics(anchor, tip):
+    """Express a pelvis-based tip pose and Jacobian in the left-foot frame."""
+    pa, Ra, Jva, Jwa = anchor
+    p, R, Jv, Jw = tip
+    offset = p - pa
+    return (
+        Ra.T @ offset,
+        Ra.T @ R,
+        Ra.T @ (Jv - Jva - np.cross(Jwa.T, offset).T),
+        Ra.T @ (Jw - Jwa),
+    )
 
 
 #
@@ -51,7 +63,7 @@ class TrajectoryNode(Node):
         leg = ['hpz', 'hpx', 'hpy', 'kny', 'aky', 'akx']
         self.chains = {}
         joint_basis = np.eye(len(self.jointnames))
-        chain_names = {'utorso': spine}
+        chain_names = {}
         for side in ('l', 'r'):
             chain_names[side + '_foot'] = [side + '_leg_' + name for name in leg]
             chain_names[side + '_hand'] = spine + [side + '_arm_' + name for name in arm]
@@ -73,35 +85,26 @@ class TrajectoryNode(Node):
         ])
         self.lam = 40.0
         self.gamma = 0.01
+        self.posture_gain = np.ones(len(self.jointnames))
+        self.posture_gain[self.jointnames.index('back_bky')] = 40.0
         self.qc = self.q0.copy()
 
-        # Use forward kinematics in the upright stance for the planted feet.
+        # Anchor the left foot in the world and measure the right foot from it.
         left_foot, _ = self.chains['l_foot']
         right_foot, _ = self.chains['r_foot']
         pleft, Rleft, _, _ = left_foot.fkin(np.zeros(6))
         pright, Rright, _, _ = right_foot.fkin(np.zeros(6))
-        pelvis_upright = np.array([0, 0, 0.862])
-        self.feet = {
-            'l_foot': (pelvis_upright + pleft, Rleft),
-            'r_foot': (pelvis_upright + pright, Rright),
-        }
+        self.anchor_position = np.array([0, 0, 0.862]) + pleft
+        self.right_foot_position = Rleft.T @ (pright - pleft)
+        self.right_foot_rotation = Rleft.T @ Rright
 
-        # Position targets in world coordinates
-        self.pstart = np.array([
-            [0, 0, 0.830],         # Pelvis
-            [0.49, 0.15, 1.21],    # Left hand
-            [0.49, -0.16, 1.20],   # Right hand
-        ])
-        self.pset = np.array([
-            [-0.03, 0, 0.780],     # Pelvis
-            [0.38, 0.12, 1.49],    # Left hand
-            [0.39, -0.13, 1.46],   # Right hand
-        ])
-        self.pfollow = np.array([
-            [0.02, 0, 0.854],      # Pelvis
-            [0.43, 0.31, 1.52],    # Left hand
-            [0.57, -0.20, 1.79],   # Right hand
-        ])
+        # Hand targets expressed relative to the left-foot anchor.
+        self.pstart = np.array([[0.49, 0.15, 1.21], [0.49, -0.16, 1.20]])
+        self.pset = np.array([[0.38, 0.12, 1.49], [0.39, -0.13, 1.46]])
+        self.pfollow = np.array([[0.43, 0.31, 1.52], [0.57, -0.20, 1.79]])
+        self.pstart -= self.anchor_position
+        self.pset -= self.anchor_position
+        self.pfollow -= self.anchor_position
 
         ##############################################################
         # SETUP NODE LOGISTICS
@@ -127,7 +130,6 @@ class TrajectoryNode(Node):
         self.release_time = 3.15
         self.gravity = np.array([0, 0, -9.81])
         self.release_swing = 0.06
-        self.pelvis_drive = np.array([2.2, 0, 2.5])
         self.ball_release = None
 
         self.timer = self.create_timer(
@@ -174,104 +176,75 @@ class TrajectoryNode(Node):
         ##############################################################
         # INVERSE KINEMATICS
 
-        pelvis, pleft, pright = pd
-        pitch = -0.05 + (0.854 - pelvis[2])
-        Rtorso = Roty(pitch)
-        lfoot, Mlfoot = self.chains['l_foot']
-        rfoot, Mrfoot = self.chains['r_foot']
-        lhand, Mlhand = self.chains['l_hand']
-        rhand, Mrhand = self.chains['r_hand']
-        torso, Mtorso = self.chains['utorso']
-        plfoot_d, Rlfoot_d = self.feet['l_foot']
-        prfoot_d, Rrfoot_d = self.feet['r_foot']
-
         q = self.qc.copy()
-        plfoot, Rlfoot, Jvlfoot, Jwlfoot = lfoot.fkin(Mlfoot @ q)
-        prfoot, Rrfoot, Jvrfoot, Jwrfoot = rfoot.fkin(Mrfoot @ q)
-        plhand, _, Jvlhand, _ = lhand.fkin(Mlhand @ q)
-        prhand, _, Jvrhand, _ = rhand.fkin(Mrhand @ q)
-        _, Rtorso_current, _, Jwtorso = torso.fkin(Mtorso @ q)
+        poses = {}
+        for tip, (chain, M) in self.chains.items():
+            p, R, Jv, Jw = chain.fkin(M @ q)
+            poses[tip] = p, R, Jv @ M, Jw @ M
+
+        anchor = poses['l_foot']
+        prfoot, Rrfoot, Jvrfoot, Jwrfoot = foot_relative_kinematics(anchor, poses['r_foot'])
+        plhand, _, Jvlhand, _ = foot_relative_kinematics(anchor, poses['l_hand'])
+        prhand, _, Jvrhand, _ = foot_relative_kinematics(anchor, poses['r_hand'])
 
         error = np.concatenate((
-            plfoot_d - pelvis - plfoot,
-            eR(Rlfoot_d, Rlfoot),
-            prfoot_d - pelvis - prfoot,
-            eR(Rrfoot_d, Rrfoot),
-            pleft - pelvis - plhand,
-            pright - pelvis - prhand,
-            eR(Rtorso, Rtorso_current),
+            self.right_foot_position - prfoot,
+            eR(self.right_foot_rotation, Rrfoot),
+            pd[0] - plhand,
+            pd[1] - prhand,
         ))
-
-        # Stack the Jacobians in the same order as the task errors.
-        J = np.vstack((
-            Jvlfoot @ Mlfoot, Jwlfoot @ Mlfoot,
-            Jvrfoot @ Mrfoot, Jwrfoot @ Mrfoot,
-            Jvlhand @ Mlhand, Jvrhand @ Mrhand,
-            Jwtorso @ Mtorso,
-        ))
-
-        # The chains are measured from the moving pelvis.
-        vpelvis, vleft, vright = vd
-        xdot = np.concatenate((
-            -vpelvis, np.zeros(3),
-            -vpelvis, np.zeros(3),
-            vleft - vpelvis,
-            vright - vpelvis,
-            np.array([0, -vpelvis[2], 0]),
-        ))
+        J = np.vstack((Jvrfoot, Jwrfoot, Jvlhand, Jvrhand))
+        xdot = np.concatenate((np.zeros(6), vd[0], vd[1]))
         Jinv = J.T @ np.linalg.inv(J @ J.T + self.gamma**2 * np.eye(J.shape[0]))
-        qdot = Jinv @ (xdot + self.lam * error)
+        # As in HW7, use spare joint motion to stay near the starting posture.
+        posture_velocity = self.posture_gain * (self.q0 - q)
+        N = np.eye(len(q)) - Jinv @ J
+        qdot = Jinv @ (xdot + self.lam * error) + N @ posture_velocity
         self.qc = self.qc + self.dt * qdot
 
         release_elapsed = self.t - self.release_time
         if abs(release_elapsed) < self.release_swing:
-            ball_center = pelvis + prhand + self.ball_offset
+            ball_center = self.anchor_position + prhand + self.ball_offset
             delta = self.hoop_center - ball_center
             distance = np.linalg.norm(delta[:2])
             g = -self.gravity[2]
 
-            # Flight tiem needed for the ball to get to the rim
+            # Flight time that minimizes launch speed while clearing the rim.
             min_entry = np.arcsin((self.ball_radius + self.rim_clearance) / self.rim_radius)
             clearance_distance = delta[2] + distance * np.tan(min_entry)
             flight_time = np.sqrt(2 * max(np.linalg.norm(delta), clearance_distance) / g)
             launch_velocity = delta / flight_time - 0.5 * self.gravity * flight_time
 
-            pelvis_drive = self.pelvis_drive.copy()
-            if distance > 0:
-                pelvis_drive[:2] = self.pelvis_drive[0] * delta[:2] / distance
-            else:
-                pelvis_drive[:2] = 0
-
-            Jhand = Jvrhand @ Mrhand
-            hand_velocity = vpelvis + Jhand @ qdot
-            Jhand_inv = Jhand.T @ np.linalg.inv(Jhand @ Jhand.T + self.gamma**2 * np.eye(3))
-            dq = Jhand_inv @ (launch_velocity - hand_velocity - pelvis_drive)
-
-            # Let the legs absorb part of the pelvis motion during release.
-            foot_velocity = -0.5 * pelvis_drive
-            Jleft_inv = Jvlfoot.T @ np.linalg.inv(
-                Jvlfoot @ Jvlfoot.T + self.gamma**2 * np.eye(3)
+            # Keep the right foot still while adding speed at the shooting hand.
+            Jrelease = np.vstack((Jvrfoot, Jwrfoot, Jvrhand))
+            xrelease = np.concatenate((np.zeros(6), launch_velocity - Jvrhand @ qdot))
+            Jrelease_inv = Jrelease.T @ np.linalg.inv(
+                Jrelease @ Jrelease.T + self.gamma**2 * np.eye(Jrelease.shape[0])
             )
-            Jright_inv = Jvrfoot.T @ np.linalg.inv(
-                Jvrfoot @ Jvrfoot.T + self.gamma**2 * np.eye(3)
-            )
-            dq += Mlfoot.T @ (Jleft_inv @ foot_velocity)
-            dq += Mrfoot.T @ (Jright_inv @ foot_velocity)
+            dq = Jrelease_inv @ xrelease
 
             u = abs(release_elapsed) / self.release_swing
             swing = release_elapsed * (1 - u)**2
             swing_rate = (1 - u) * (1 - 3 * u)
-            pelvis = pelvis + swing * pelvis_drive
-            vpelvis = vpelvis + swing_rate * pelvis_drive
             q = q + swing * dq
             qdot = qdot + swing_rate * dq
 
-        hand, _, Jv, _ = rhand.fkin(Mrhand @ q)
-        ball_position = pelvis + hand + self.ball_offset
+        # Invert pelvis-to-left-foot kinematics to place the pelvis in RViz.
+        lfoot, Mlfoot = self.chains['l_foot']
+        pfoot, Rfoot, Jvfoot, Jwfoot = lfoot.fkin(Mlfoot @ q)
+        pelvis_rotation = Rfoot.T
+        pelvis = self.anchor_position - pelvis_rotation @ pfoot
+
+        rhand, Mrhand = self.chains['r_hand']
+        hand, Rhand, Jvhand, Jwhand = rhand.fkin(Mrhand @ q)
+        hand_pose = hand, Rhand, Jvhand @ Mrhand, Jwhand @ Mrhand
+        anchor = pfoot, Rfoot, Jvfoot @ Mlfoot, Jwfoot @ Mlfoot
+        hand, _, Jhand, _ = foot_relative_kinematics(anchor, hand_pose)
+        ball_position = self.anchor_position + hand + self.ball_offset
         if release_elapsed >= -1e-9:
             if self.ball_release is None:
                 self.ball_release = ball_position.copy()
-                self.ball_velocity = vpelvis + Jv @ Mrhand @ qdot
+                self.ball_velocity = Jhand @ qdot
                 vz = self.ball_velocity[2]
                 g = -self.gravity[2]
                 height = self.ball_release[2] - self.ball_radius
@@ -291,7 +264,7 @@ class TrajectoryNode(Node):
         self.tfbroad.sendTransform(TransformStamped(
             header=header,
             child_frame_id='pelvis',
-            transform=Transform_from_Rp(np.eye(3), pelvis),
+            transform=Transform_from_Rp(pelvis_rotation, pelvis),
         ))
 
         self.pubjoint.publish(JointState(
