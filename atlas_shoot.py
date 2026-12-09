@@ -1,7 +1,6 @@
 import rclpy
 import numpy as np
 
-from asyncio import Future
 from pathlib import Path
 from xml.etree import ElementTree
 from rclpy.node import Node
@@ -36,10 +35,9 @@ def foot_relative_kinematics(anchor, tip):
 class TrajectoryNode(Node):
 
     # Initialization
-    def __init__(self, name, future):
+    def __init__(self, name):
 
         super().__init__(name)
-        self.future = future
 
         ##############################################################
         # INITIALIZE TRAJECTORY DATA
@@ -87,14 +85,13 @@ class TrajectoryNode(Node):
         self.gamma = 0.01
         self.posture_gain = np.ones(len(self.jointnames))
         self.posture_gain[self.jointnames.index('back_bky')] = 40.0
-        self.qc = self.q0.copy()
 
         # Anchor the left foot in the world and measure the right foot from it.
         left_foot, _ = self.chains['l_foot']
         right_foot, _ = self.chains['r_foot']
         pleft, Rleft, _, _ = left_foot.fkin(np.zeros(6))
         pright, Rright, _, _ = right_foot.fkin(np.zeros(6))
-        self.anchor_position = np.array([0, 0, 0.862]) + pleft
+        self.anchor_reference = np.array([0, 0, 0.862]) + pleft
         self.right_foot_position = Rleft.T @ (pright - pleft)
         self.right_foot_rotation = Rleft.T @ Rright
 
@@ -102,9 +99,9 @@ class TrajectoryNode(Node):
         self.pstart = np.array([[0.49, 0.15, 1.21], [0.49, -0.16, 1.20]])
         self.pset = np.array([[0.38, 0.12, 1.49], [0.39, -0.13, 1.46]])
         self.pfollow = np.array([[0.43, 0.31, 1.52], [0.57, -0.20, 1.79]])
-        self.pstart -= self.anchor_position
-        self.pset -= self.anchor_position
-        self.pfollow -= self.anchor_position
+        self.pstart -= self.anchor_reference
+        self.pset -= self.anchor_reference
+        self.pfollow -= self.anchor_reference
 
         ##############################################################
         # SETUP NODE LOGISTICS
@@ -115,22 +112,24 @@ class TrajectoryNode(Node):
 
         # Update at 100 Hz
         self.dt = 0.01
-        self.t = -self.dt
 
-        self.end_time = 5.70
+        self.return_end = 5.70
         self.tfbroad = TransformBroadcaster(self)
         # Read the rim center from the same URDF as the RViz launch.
         hoop_urdf = Path(__file__).resolve().parent / 'atlas_description/urdf/basketball_hoop.urdf'
         rim_origin = ElementTree.parse(hoop_urdf).find("./joint[@name='court_to_hoop']/origin")
         self.hoop_center = np.fromstring(rim_origin.get('xyz'), sep=' ')
         self.ball_radius = 0.12
-        self.rim_radius = 0.225 
+        self.rim_radius = 0.225
         self.rim_clearance = 0.005
         self.ball_offset = np.array([0, 0.06, 0.12])
         self.release_time = 3.15
         self.gravity = np.array([0, 0, -9.81])
         self.release_swing = 0.06
-        self.ball_release = None
+        self.rng = np.random.default_rng()
+        self.shot_distances = [2.50, 2.85, 3.20, 3.55]
+        self.shot_distance = None
+        self.reset_shot()
 
         self.timer = self.create_timer(
             self.dt, self.update
@@ -139,6 +138,18 @@ class TrajectoryNode(Node):
         self.get_logger().info(
             'Atlas basketball shooting trajectory started'
         )
+
+    def reset_shot(self):
+        # Pick a visibly different spot centered in front of the hoop.
+        choices = [distance for distance in self.shot_distances
+                   if distance != self.shot_distance]
+        self.shot_distance = self.rng.choice(choices)
+        self.anchor_position = self.anchor_reference.copy()
+        self.anchor_position[:2] += self.hoop_center[:2] - [self.shot_distance, 0]
+        self.get_logger().info(f'Starting shot {self.shot_distance:.2f} m from the hoop')
+        self.qc = self.q0.copy()
+        self.ball_release = None
+        self.t = -self.dt
 
     #
     # Shutdown
@@ -170,7 +181,7 @@ class TrajectoryNode(Node):
         elif self.t < 4.15:
             pd, vd = hold(self.pfollow)
         else:
-            pd, vd = goto(min(self.t, self.end_time) - 4.15, 1.55,
+            pd, vd = goto(min(self.t, self.return_end) - 4.15, 1.55,
                          self.pfollow, self.pstart)
 
         ##############################################################
@@ -241,6 +252,7 @@ class TrajectoryNode(Node):
         anchor = pfoot, Rfoot, Jvfoot @ Mlfoot, Jwfoot @ Mlfoot
         hand, _, Jhand, _ = foot_relative_kinematics(anchor, hand_pose)
         ball_position = self.anchor_position + hand + self.ball_offset
+        landed = False
         if release_elapsed >= -1e-9:
             if self.ball_release is None:
                 self.ball_release = ball_position.copy()
@@ -249,6 +261,7 @@ class TrajectoryNode(Node):
                 g = -self.gravity[2]
                 height = self.ball_release[2] - self.ball_radius
                 self.landing_time = (vz + np.sqrt(vz**2 + 2 * g * height)) / g
+            landed = release_elapsed >= self.landing_time
             flight = min(max(release_elapsed, 0), self.landing_time)
             ball_position = self.ball_release + self.ball_velocity * flight + 0.5 * self.gravity * flight**2
 
@@ -281,15 +294,10 @@ class TrajectoryNode(Node):
         ))
 
         ##############################################################
-        # STOP TRAJECTORY AFTER FINAL PUBLISH
+        # START ANOTHER SHOT AFTER PUBLISHING THE LANDING
 
-        if self.t >= self.end_time - 1e-9:
-            self.timer.cancel()
-
-            if not self.future.done():
-                self.future.set_result(
-                    'Shooting motion complete'
-                )
+        if landed:
+            self.reset_shot()
 
 
 #
@@ -297,37 +305,18 @@ class TrajectoryNode(Node):
 #
 def main(args=None):
 
-    # Initialize ROS
     rclpy.init(args=args)
-
-    # Create future object
-    future = Future()
-
-    # Initialize trajectory node
-    trajectory = TrajectoryNode(
-        'trajectory', future
-    )
-
-    # Run until trajectory completes
+    trajectory = None
     try:
-        rclpy.spin_until_future_complete(
-            trajectory, future
-        )
-
+        trajectory = TrajectoryNode('trajectory')
+        rclpy.spin(trajectory)
     except KeyboardInterrupt:
-        trajectory.get_logger().info(
-            'Interrupted'
-        )
-
-    # Report completion
-    if future.done():
-        trajectory.get_logger().info(
-            'Stopping: ' + future.result()
-        )
-
-    # Shutdown
-    trajectory.shutdown()
-    rclpy.shutdown()
+        pass
+    finally:
+        if trajectory is not None:
+            trajectory.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':
