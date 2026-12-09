@@ -34,6 +34,8 @@ def foot_relative_kinematics(anchor, tip):
 #
 class TrajectoryNode(Node):
 
+    two_handed = False
+
     # Initialization
     def __init__(self, name):
 
@@ -83,6 +85,7 @@ class TrajectoryNode(Node):
         ])
         self.lam = 40.0
         self.gamma = 0.01
+        self.preferred_posture = self.q0.copy()
         self.posture_gain = np.ones(len(self.jointnames))
         self.posture_gain[self.jointnames.index('back_bky')] = 40.0
 
@@ -126,6 +129,7 @@ class TrajectoryNode(Node):
         self.release_time = 3.15
         self.gravity = np.array([0, 0, -9.81])
         self.release_swing = 0.06
+        self.release_weights = np.ones(len(self.jointnames))
         self.rng = np.random.default_rng()
         self.shot_distances = [2.50, 2.85, 3.20, 3.55]
         self.shot_distance = None
@@ -208,14 +212,15 @@ class TrajectoryNode(Node):
         xdot = np.concatenate((np.zeros(6), vd[0], vd[1]))
         Jinv = J.T @ np.linalg.inv(J @ J.T + self.gamma**2 * np.eye(J.shape[0]))
         # As in HW7, use spare joint motion to stay near the starting posture.
-        posture_velocity = self.posture_gain * (self.q0 - q)
+        posture_velocity = self.posture_gain * (self.preferred_posture - q)
         N = np.eye(len(q)) - Jinv @ J
         qdot = Jinv @ (xdot + self.lam * error) + N @ posture_velocity
         self.qc = self.qc + self.dt * qdot
 
         release_elapsed = self.t - self.release_time
         if abs(release_elapsed) < self.release_swing:
-            ball_center = self.anchor_position + prhand + self.ball_offset
+            hand_center = (plhand + prhand) / 2 if self.two_handed else prhand
+            ball_center = self.anchor_position + hand_center + self.ball_offset
             delta = self.hoop_center - ball_center
             distance = np.linalg.norm(delta[:2])
             g = -self.gravity[2]
@@ -226,13 +231,17 @@ class TrajectoryNode(Node):
             flight_time = np.sqrt(2 * max(np.linalg.norm(delta), clearance_distance) / g)
             launch_velocity = delta / flight_time - 0.5 * self.gravity * flight_time
 
-            # Keep the right foot still while adding speed at the shooting hand.
-            Jrelease = np.vstack((Jvrfoot, Jwrfoot, Jvrhand))
-            xrelease = np.concatenate((np.zeros(6), launch_velocity - Jvrhand @ qdot))
-            Jrelease_inv = Jrelease.T @ np.linalg.inv(
-                Jrelease @ Jrelease.T + self.gamma**2 * np.eye(Jrelease.shape[0])
+            # Give each shooting hand the ball's launch velocity.
+            Jshoot = np.vstack((Jvlhand, Jvrhand)) if self.two_handed else Jvrhand
+            vshoot = np.tile(launch_velocity, 2) if self.two_handed else launch_velocity
+            Jrelease = np.vstack((Jvrfoot, Jwrfoot, Jshoot))
+            xrelease = np.concatenate((np.zeros(6), vshoot - Jshoot @ qdot))
+            # Weight joint motion before solving the release task.
+            Jweighted = Jrelease * self.release_weights
+            Jrelease_inv = Jweighted.T @ np.linalg.inv(
+                Jweighted @ Jweighted.T + self.gamma**2 * np.eye(Jrelease.shape[0])
             )
-            dq = Jrelease_inv @ xrelease
+            dq = self.release_weights * (Jrelease_inv @ xrelease)
 
             u = abs(release_elapsed) / self.release_swing
             swing = release_elapsed * (1 - u)**2
@@ -251,6 +260,12 @@ class TrajectoryNode(Node):
         hand_pose = hand, Rhand, Jvhand @ Mrhand, Jwhand @ Mrhand
         anchor = pfoot, Rfoot, Jvfoot @ Mlfoot, Jwfoot @ Mlfoot
         hand, _, Jhand, _ = foot_relative_kinematics(anchor, hand_pose)
+        if self.two_handed:
+            lhand, Mlhand = self.chains['l_hand']
+            p, R, Jv, Jw = lhand.fkin(Mlhand @ q)
+            left, _, Jleft, _ = foot_relative_kinematics(anchor, (p, R, Jv @ Mlhand, Jw @ Mlhand))
+            hand = (left + hand) / 2
+            Jhand = (Jleft + Jhand) / 2
         ball_position = self.anchor_position + hand + self.ball_offset
         landed = False
         if release_elapsed >= -1e-9:
@@ -303,12 +318,12 @@ class TrajectoryNode(Node):
 #
 # Main Code
 #
-def main(args=None):
+def main(args=None, node_type=TrajectoryNode):
 
     rclpy.init(args=args)
     trajectory = None
     try:
-        trajectory = TrajectoryNode('trajectory')
+        trajectory = node_type('trajectory')
         rclpy.spin(trajectory)
     except KeyboardInterrupt:
         pass
